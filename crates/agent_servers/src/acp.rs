@@ -247,6 +247,14 @@ struct ClientContext {
     pending_session_updates: Option<Rc<RefCell<PendingSessionUpdates>>>,
     session_list: Rc<RefCell<Option<Rc<AcpSessionList>>>>,
     request_elicitations: Entity<ElicitationStore>,
+    /// Command announcements that arrived before their session was registered.
+    ///
+    /// An agent may announce its slash commands from inside `session/new`,
+    /// which is before the client has a session to attach them to (the id
+    /// only exists once the response lands). Dropping them left the editor
+    /// rejecting every `/command` with "available commands: none", so they
+    /// are held here and applied when the session is registered.
+    early_commands: Rc<RefCell<HashMap<acp_v2::SessionId, Vec<acp::AvailableCommand>>>>,
     // Legacy and ingress-only contexts do not track caller ownership of outgoing RPCs.
     active_request_scopes: Option<RefCell<HashSet<acp_v2::RequestId>>>,
     /// A v1 agent may only send `subagent_update` after Zed advertises the `subagents`

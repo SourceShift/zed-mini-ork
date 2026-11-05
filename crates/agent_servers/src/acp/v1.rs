@@ -76,6 +76,7 @@ pub struct AcpConnection {
     agent_version: Option<SharedString>,
     connection: ConnectionTo<Agent>,
     sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>>,
+    early_commands: Rc<RefCell<HashMap<acp_v2::SessionId, Vec<acp::AvailableCommand>>>>,
     pending_sessions: RefCell<HashMap<acp_v2::SessionId, PendingAcpSession>>,
     auth_methods: Vec<acp_v2::AuthMethod>,
     agent_server_store: WeakEntity<AgentServerStore>,
@@ -556,6 +557,7 @@ impl AcpConnection {
         } = transport::spawn_stdio(&project, command, cx)?;
         let mut child = transport::OwnedChild(child);
         let sessions = Rc::new(RefCell::new(HashMap::default()));
+        let early_commands = Rc::new(RefCell::new(HashMap::default()));
 
         let (release_channel, version): (Option<&str>, String) = cx.update(|cx| {
             (
@@ -574,6 +576,7 @@ impl AcpConnection {
         let accepts_subagent_updates = client_capabilities.subagents.is_some();
         let dispatch_context = ClientContext {
             sessions: sessions.clone(),
+            early_commands: early_commands.clone(),
             session_list: client_session_list.clone(),
             request_elicitations: request_elicitations.clone(),
             active_request_scopes: None,
@@ -727,6 +730,7 @@ impl AcpConnection {
             telemetry_id,
             agent_version,
             sessions,
+            early_commands,
             pending_sessions: RefCell::new(HashMap::default()),
             agent_capabilities: response.agent_capabilities,
             accepts_subagent_updates,
@@ -753,6 +757,7 @@ impl AcpConnection {
     fn new_for_test(
         connection: ConnectionTo<Agent>,
         sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>>,
+        early_commands: Rc<RefCell<HashMap<acp_v2::SessionId, Vec<acp::AvailableCommand>>>>,
         agent_capabilities: acp::AgentCapabilities,
         accepts_subagent_updates: bool,
         request_elicitations: Entity<ElicitationStore>,
@@ -772,6 +777,7 @@ impl AcpConnection {
             agent_version: None,
             connection,
             sessions,
+            early_commands,
             pending_sessions: RefCell::new(HashMap::default()),
             auth_methods: vec![],
             agent_server_store,
@@ -822,7 +828,7 @@ impl AcpConnection {
             }
         });
         self.sessions.borrow_mut().insert(
-            session_id,
+            session_id.clone(),
             AcpSession {
                 thread: thread.downgrade(),
                 is_subagent: false,
@@ -833,6 +839,26 @@ impl AcpConnection {
                 _release_subscription: release_subscription,
             },
         );
+
+        // Commands announced during `session/new`, before this registration.
+        let early_commands = self.early_commands.borrow_mut().remove(&session_id);
+        if let Some(commands) = early_commands {
+            if let Err(error) = thread
+                .update(cx, |thread, cx| {
+                    thread.handle_session_update(
+                        acp::SessionUpdate::AvailableCommandsUpdate(
+                            acp::AvailableCommandsUpdate::new(commands),
+                        ),
+                        cx,
+                    )
+                })
+                .flatten_acp()
+            {
+                log::error!(
+                    "Failed to apply commands announced before session {session_id:?} registered: {error:?}"
+                );
+            }
+        }
     }
 
     fn remove_session(&self, session_id: &acp_v2::SessionId, thread_id: gpui::EntityId) {
@@ -2112,6 +2138,7 @@ pub mod test_support {
         let logout_count = Arc::new(AtomicUsize::new(0));
         let sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>> =
             Rc::new(RefCell::new(HashMap::default()));
+        let early_commands = Rc::new(RefCell::new(HashMap::default()));
         let client_session_list: Rc<RefCell<Option<Rc<AcpSessionList>>>> =
             Rc::new(RefCell::new(None));
 
@@ -2268,6 +2295,7 @@ pub mod test_support {
         let request_elicitations = cx.new(|_| ElicitationStore::default());
         let dispatch_context = ClientContext {
             sessions: sessions.clone(),
+            early_commands: early_commands.clone(),
             session_list: client_session_list.clone(),
             request_elicitations: request_elicitations.clone(),
             active_request_scopes: None,
@@ -2290,6 +2318,7 @@ pub mod test_support {
             AcpConnection::new_for_test(
                 client_conn,
                 sessions,
+                early_commands,
                 agent_capabilities,
                 false,
                 request_elicitations,
@@ -7004,12 +7033,14 @@ mod tests {
             .await
             .expect("failed to receive ACP connection");
         let sessions = Rc::new(RefCell::new(HashMap::default()));
+        let early_commands = Rc::new(RefCell::new(HashMap::default()));
 
         let connection = cx.update(|cx| {
             let request_elicitations = cx.new(|_| ElicitationStore::default());
             AcpConnection::new_for_test(
                 client_conn,
                 sessions,
+                early_commands,
                 acp::AgentCapabilities::default(),
                 false,
                 request_elicitations,
@@ -7509,6 +7540,9 @@ exit 7
     struct NewSessionTestBehavior {
         received: async_channel::Sender<agent_client_protocol::RequestCancellation>,
         respond: async_channel::Receiver<Result<acp::NewSessionResponse, acp::Error>>,
+        /// Announced from inside `session/new`, before the response names the
+        /// session the client will register.
+        announce_before_response: Vec<acp::SessionUpdate>,
         updates: Vec<acp::SessionUpdate>,
     }
 
@@ -7561,6 +7595,7 @@ exit 7
 
         let sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>> =
             Rc::new(RefCell::new(HashMap::default()));
+        let early_commands = Rc::new(RefCell::new(HashMap::default()));
         let client_session_list: Rc<RefCell<Option<Rc<AcpSessionList>>>> =
             Rc::new(RefCell::new(None));
 
@@ -7610,6 +7645,14 @@ exit 7
                                 .as_ref()
                                 .ok()
                                 .map(|response| response.session_id.clone());
+                            if let Some(session_id) = &session_id {
+                                for update in behavior.announce_before_response {
+                                    connection.send_notification(acp::SessionNotification::new(
+                                        session_id.clone(),
+                                        update,
+                                    ))?;
+                                }
+                            }
                             responder.respond_with_result(response)?;
                             if let Some(session_id) = session_id {
                                 for update in behavior.updates {
@@ -7753,6 +7796,7 @@ exit 7
         let request_elicitations = cx.new(|_| ElicitationStore::default());
         let dispatch_context = ClientContext {
             sessions: sessions.clone(),
+            early_commands: early_commands.clone(),
             session_list: client_session_list.clone(),
             request_elicitations: request_elicitations.clone(),
             active_request_scopes: None,
@@ -7780,6 +7824,7 @@ exit 7
             AcpConnection::new_for_test(
                 client_conn,
                 sessions,
+                early_commands,
                 agent_capabilities,
                 accepts_subagent_updates,
                 request_elicitations,
@@ -8138,6 +8183,7 @@ exit 7
         let store = cx.new(|_| ElicitationStore::default());
         let context = ClientContext {
             sessions: Rc::new(RefCell::new(HashMap::default())),
+            early_commands: Rc::new(RefCell::new(HashMap::default())),
             session_list: Rc::new(RefCell::new(None)),
             request_elicitations: store.clone(),
             active_request_scopes: None,
@@ -8293,6 +8339,7 @@ exit 7
         );
         let context_for = |accepts_subagent_updates, cx: &mut gpui::TestAppContext| ClientContext {
             sessions: sessions.clone(),
+            early_commands: Rc::new(RefCell::new(HashMap::default())),
             session_list: Rc::new(RefCell::new(None)),
             request_elicitations: cx.new(|_| ElicitationStore::default()),
             active_request_scopes: None,
@@ -8473,6 +8520,7 @@ exit 7
     async fn disconnect_cleanup_runs_once_for_both_completion_paths(cx: &mut gpui::TestAppContext) {
         let context = ClientContext {
             sessions: Rc::new(RefCell::new(HashMap::default())),
+            early_commands: Rc::new(RefCell::new(HashMap::default())),
             session_list: Rc::new(RefCell::new(None)),
             request_elicitations: cx.new(|_| ElicitationStore::default()),
             active_request_scopes: None,
@@ -8509,6 +8557,7 @@ exit 7
                 Some(NewSessionTestBehavior {
                     received,
                     respond: response_released,
+                    announce_before_response: Vec::new(),
                     updates: vec![acp::SessionUpdate::AgentMessageChunk(
                         acp::ContentChunk::new("First update immediately after creation".into()),
                     )],
@@ -8576,6 +8625,7 @@ exit 7
                 Some(NewSessionTestBehavior {
                     received,
                     respond: response_released,
+                    announce_before_response: Vec::new(),
                     updates: Vec::new(),
                 }),
                 None,
@@ -8636,6 +8686,7 @@ exit 7
                 Some(NewSessionTestBehavior {
                     received,
                     respond: response_released,
+                    announce_before_response: Vec::new(),
                     updates: Vec::new(),
                 }),
                 None,
@@ -8689,6 +8740,7 @@ exit 7
                 Some(NewSessionTestBehavior {
                     received,
                     respond: response_released,
+                    announce_before_response: Vec::new(),
                     updates: Vec::new(),
                 }),
                 None,
@@ -8741,6 +8793,7 @@ exit 7
                 Some(NewSessionTestBehavior {
                     received,
                     respond: response_released,
+                    announce_before_response: Vec::new(),
                     updates: Vec::new(),
                 }),
                 None,
@@ -9104,11 +9157,68 @@ exit 7
         reloaded_thread.read_with(cx, |thread, _| assert!(thread.notices().is_empty()));
     }
 
-    // Regression test: per the ACP spec, an agent replays the entire conversation
-    // history as `session/update` notifications *before* responding to the
-    // `session/load` request. These notifications must be applied to the
-    // reconstructed thread, not dropped because the session hasn't been
-    // registered yet.
+    // Regression test: an agent may announce its slash commands from inside
+    // `session/new`, before the client has the session id that response carries.
+    // Those announcements must be applied once the session registers; dropping
+    // them left every `/command` rejected as unknown.
+    #[gpui::test]
+    async fn test_new_session_keeps_commands_announced_before_the_response(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (received, request_received) = async_channel::bounded(1);
+        let (respond, response_released) = async_channel::bounded(1);
+        let (connection, project, _, _, _, _, _keep_agent_alive) =
+            connect_fake_agent_with_new_session_behavior(
+                None,
+                None,
+                Some(NewSessionTestBehavior {
+                    received,
+                    respond: response_released,
+                    announce_before_response: vec![
+                        acp::SessionUpdate::AvailableCommandsUpdate(
+                            acp::AvailableCommandsUpdate::new(vec![acp::AvailableCommand::new(
+                                "status", "Run card",
+                            )]),
+                        ),
+                    ],
+                    updates: Vec::new(),
+                }),
+                None,
+                cx,
+            )
+            .await;
+
+        let creation = cx.update(|cx| {
+            connection.clone().new_session(
+                project,
+                util::path_list::PathList::new(&[std::path::Path::new("/a")]),
+                cx,
+            )
+        });
+        request_received.recv().await.expect("new-session request");
+        respond
+            .try_send(Ok(acp::NewSessionResponse::new(acp::SessionId::new(
+                "unused",
+            ))))
+            .expect("release response and announced commands");
+
+        let thread = creation.await.expect("new session");
+        cx.run_until_parked();
+
+        let commands = thread.read_with(cx, |thread, _| {
+            thread
+                .available_commands()
+                .iter()
+                .map(|command| command.name.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(commands, vec!["status"]);
+    }
+
+    // Per the ACP spec, an agent replays the entire conversation history as
+    // `session/update` notifications *before* responding to the `session/load`
+    // request. These notifications must be applied to the reconstructed thread,
+    // not dropped because the session hasn't been registered yet.
     #[gpui::test]
     async fn test_load_session_replays_notifications_sent_before_response(
         cx: &mut gpui::TestAppContext,
@@ -10215,6 +10325,20 @@ fn handle_session_notification(
     let (thread, session_modes, config_opts_data) = {
         let sessions = ctx.sessions.borrow();
         let Some(session) = sessions.get(&session_id) else {
+            // An agent that announces its slash commands from inside
+            // `session/new` is ahead of this map by exactly one request: the
+            // session is registered when the response is processed. Hold the
+            // announcement until then instead of discarding it — the editor
+            // otherwise treats every `/command` as unknown for the life of
+            // the thread.
+            if let acp::SessionUpdate::AvailableCommandsUpdate(update) = &notification.update {
+                ctx.early_commands
+                    .borrow_mut()
+                    .entry(session_id.clone())
+                    .or_default()
+                    .extend(update.available_commands.iter().cloned());
+                return;
+            }
             log::warn!(
                 "Received session notification for unknown session: {:?}",
                 session_id
