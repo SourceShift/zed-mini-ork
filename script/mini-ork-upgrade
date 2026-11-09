@@ -79,7 +79,13 @@ if [[ "$resume" == 0 ]]; then
   # of each patch -- the rebased one was made against a base closest to the new
   # tag -- and restore oldest-first order for the cherry-pick. (patch-id output
   # follows input order, and rev-list is newest-first.)
-  commits=$(git rev-list "${old_base}..HEAD" --no-merges --not --tags='v*' |
+  #
+  # A base advance made by hand can record the whole fork delta as one squashed
+  # commit whose parent is the tag ("mini-ork: base vX"). Replaying that would add
+  # every fork file a second time, and this script writes MINI_ORK_BASE itself, so
+  # skip the base-marker commits outright.
+  commits=$(git rev-list "${old_base}..HEAD" --no-merges --not --tags='v*' \
+      --invert-grep --grep='^mini-ork: base ' |
     git diff-tree --stdin -p |
     git patch-id --stable |
     awk '!seen[$1]++ { print $2 }' |
