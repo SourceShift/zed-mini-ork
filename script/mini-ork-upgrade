@@ -71,7 +71,19 @@ if [[ "$resume" == 0 ]]; then
   # fork edit caused. Anything reachable from a vX.Y.Z tag is upstream, not ours.
   # The base advances themselves are merge commits, and their content is carried
   # by the commits they merge.
-  commits=$(git rev-list --reverse --no-merges "${old_base}..HEAD" --not --tags='v*')
+  #
+  # A base advance also replays the fork's own earlier commits onto the new tag,
+  # so after one the range holds each pre-upgrade commit twice: the original and
+  # its rebased copy, different SHAs but the same patch. Replaying both adds the
+  # same files twice and stops on a file/directory conflict. Keep the newest copy
+  # of each patch -- the rebased one was made against a base closest to the new
+  # tag -- and restore oldest-first order for the cherry-pick. (patch-id output
+  # follows input order, and rev-list is newest-first.)
+  commits=$(git rev-list "${old_base}..HEAD" --no-merges --not --tags='v*' |
+    git diff-tree --stdin -p |
+    git patch-id --stable |
+    awk '!seen[$1]++ { print $2 }' |
+    awk '{ commits[NR] = $0 } END { for (i = NR; i > 0; i--) print commits[i] }')
   [[ -n "$commits" ]] || { echo "mini-ork-upgrade: no mini-ork commits after ${old_base}" >&2; exit 1; }
   echo "mini-ork commits to carry over:"
   # shellcheck disable=SC2086
