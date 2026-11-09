@@ -63,10 +63,19 @@ if [[ "$resume" == 0 ]]; then
     exit 1
   fi
   old_base="$(cat MINI_ORK_BASE)"
-  commits=$(git rev-list --reverse "${old_base}..HEAD")
+  # The range can also contain Zed's own stable-line commits: advancing the base
+  # merges another release line into this branch, so commits that are not in the
+  # old base but are in Zed's past end up here. They are already in the new base,
+  # and replaying them re-applies obsolete release bookkeeping (a
+  # crates/zed/RELEASE_CHANNEL flip, a version bump) and stops on a conflict no
+  # fork edit caused. Anything reachable from a vX.Y.Z tag is upstream, not ours.
+  # The base advances themselves are merge commits, and their content is carried
+  # by the commits they merge.
+  commits=$(git rev-list --reverse --no-merges "${old_base}..HEAD" --not --tags='v*')
   [[ -n "$commits" ]] || { echo "mini-ork-upgrade: no mini-ork commits after ${old_base}" >&2; exit 1; }
   echo "mini-ork commits to carry over:"
-  git log --oneline "${old_base}..HEAD"
+  # shellcheck disable=SC2086
+  git log --oneline $commits
   git fetch --depth 1 "$upstream" "refs/tags/${tag}:refs/tags/${tag}"
   if [[ -e crates/mini_ork_ui ]]; then
     # The replay starts before the crate became a submodule, so its earliest
