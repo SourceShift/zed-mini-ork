@@ -61,6 +61,7 @@ exists	assets/images/llm/zai.png
 
 # ACP early commands, thread lookup, mini-ork settings
 path	crates/agent_servers/src/acp.rs	early_commands: Rc<RefCell<HashMap
+path	crates/agent_servers/src/acp/v1.rs	early_commands: Rc<RefCell<HashMap
 path	crates/agent_ui/src/thread_metadata_store.rs	pub fn entry_by_session_id(&self, session_id: &str)
 path	crates/settings/src/vscode_import.rs	mini_ork: None,
 path	crates/settings_content/src/mini_ork.rs	pub struct MiniOrkSettingsContent
